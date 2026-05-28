@@ -1,0 +1,32 @@
+{
+  "poll_interval_seconds": 30,
+  "poll_jitter_seconds": 5,
+  "request_timeout_seconds": 10,
+  "failure_backoff": {
+    "initial_seconds": 60,
+    "max_seconds": 300,
+    "multiplier": 2
+  },
+  "disabled_time_windows": [
+    {
+      "start": "02:30",
+      "end": "09:00"
+    },
+    {
+      "start": "15:30",
+      "end": "20:00"
+    }
+  ],
+  "cmb": {
+    "gold_no": "AU9999",
+    "url": "https://m.cmbchina.com/api/rate/gold"
+  },
+  "thresholds": {
+    "buy_below": 950,
+    "sell_above": [990, 1000]
+  },
+  "feishu": {
+    "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/replace-with-your-token",
+    "secret": ""
+  }
+}
