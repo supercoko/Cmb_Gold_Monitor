@@ -10,13 +10,14 @@ import hashlib
 import hmac
 import json
 import logging
+import logging.handlers
 import random
 import sys
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,13 @@ DEFAULT_FAILURE_BACKOFF_INITIAL_SECONDS = 60.0
 DEFAULT_FAILURE_BACKOFF_MAX_SECONDS = 300.0
 DEFAULT_FAILURE_BACKOFF_MULTIPLIER = 2.0
 DEFAULT_GOLD_NO = "AU9999"
+DEFAULT_LOG_LEVEL = "INFO"
+DEFAULT_LOG_FILE = ".log/cmb_gold_monitor.log"
+DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024
+DEFAULT_LOG_BACKUP_COUNT = 5
+DEFAULT_LOG_TO_CONSOLE = True
+LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
+VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 
 class MonitorError(Exception):
@@ -82,12 +90,22 @@ class TimeWindow:
 
 
 @dataclass(frozen=True)
+class LoggingConfig:
+    level: str
+    file: str | None
+    max_bytes: int
+    backup_count: int
+    to_console: bool
+
+
+@dataclass(frozen=True)
 class MonitorConfig:
     poll_interval_seconds: float
     poll_jitter_seconds: float
     request_timeout_seconds: float
     failure_backoff: BackoffConfig
     disabled_time_windows: tuple[TimeWindow, ...]
+    logging: LoggingConfig
     cmb: CmbConfig
     thresholds: ThresholdConfig
     feishu: FeishuConfig
@@ -178,6 +196,7 @@ def load_config(path: str | Path = DEFAULT_CONFIG_PATH) -> MonitorConfig:
     )
     failure_backoff = _parse_backoff_config(root.get("failure_backoff", {}))
     disabled_time_windows = _parse_disabled_time_windows(root.get("disabled_time_windows", []))
+    logging_config = _parse_logging_config(root.get("logging", {}))
 
     cmb_raw = _require_object(root.get("cmb", {}), "cmb")
     cmb = CmbConfig(
@@ -205,6 +224,7 @@ def load_config(path: str | Path = DEFAULT_CONFIG_PATH) -> MonitorConfig:
         request_timeout_seconds=request_timeout,
         failure_backoff=failure_backoff,
         disabled_time_windows=disabled_time_windows,
+        logging=logging_config,
         cmb=cmb,
         thresholds=thresholds,
         feishu=feishu,
@@ -448,20 +468,75 @@ def run_monitor(config: MonitorConfig, *, once: bool = False, dry_run: bool = Fa
         time.sleep(max(0.0, next_delay - elapsed))
 
 
+def configure_logging(config: LoggingConfig) -> None:
+    """Configure root logging to write to a rotating file and/or the console."""
+    root = logging.getLogger()
+    root.setLevel(getattr(logging, config.level, logging.INFO))
+
+    # Drop any handlers from a previous configuration so repeated calls
+    # (e.g. in tests) don't duplicate log lines.
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+        handler.close()
+
+    formatter = logging.Formatter(LOG_FORMAT)
+
+    if config.file:
+        log_path = Path(config.file)
+        if log_path.parent and not log_path.parent.exists():
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.handlers.RotatingFileHandler(
+            log_path,
+            maxBytes=config.max_bytes,
+            backupCount=config.backup_count,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(formatter)
+        root.addHandler(file_handler)
+
+    if config.to_console or not config.file:
+        console_handler = logging.StreamHandler()
+        console_handler.setFormatter(formatter)
+        root.addHandler(console_handler)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Monitor CMB public gold quotes and alert via Feishu.")
     parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="Path to config JSON. Default: config.json")
     parser.add_argument("--once", action="store_true", help="Poll once and exit.")
     parser.add_argument("--dry-run", action="store_true", help="Print alerts instead of sending Feishu messages.")
+    parser.add_argument(
+        "--log-file",
+        help="Override logging.file from config. Path to the log file.",
+    )
+    parser.add_argument(
+        "--log-level",
+        choices=VALID_LOG_LEVELS,
+        help="Override logging.level from config.",
+    )
+    parser.add_argument(
+        "--no-console-log",
+        action="store_true",
+        help="Disable console logging (still writes to the log file if configured).",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    # Basic console logging until the config (and its logging section) is loaded.
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
 
     try:
         config = load_config(args.config)
+        log_config = config.logging
+        if args.log_file is not None:
+            log_config = replace(log_config, file=args.log_file)
+        if args.log_level is not None:
+            log_config = replace(log_config, level=args.log_level)
+        if args.no_console_log:
+            log_config = replace(log_config, to_console=False)
+        configure_logging(log_config)
         run_monitor(config, once=args.once, dry_run=args.dry_run)
     except KeyboardInterrupt:
         logging.info("Stopped by user.")
@@ -529,6 +604,30 @@ def _parse_non_negative_float(value: Any, name: str) -> float:
     return parsed
 
 
+def _parse_positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool):
+        raise ConfigError(f"{name} must be a positive integer.")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{name} must be a positive integer.") from exc
+    if parsed <= 0:
+        raise ConfigError(f"{name} must be greater than 0.")
+    return parsed
+
+
+def _parse_non_negative_int(value: Any, name: str) -> int:
+    if isinstance(value, bool):
+        raise ConfigError(f"{name} must be a non-negative integer.")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{name} must be a non-negative integer.") from exc
+    if parsed < 0:
+        raise ConfigError(f"{name} must be greater than or equal to 0.")
+    return parsed
+
+
 def _parse_backoff_config(value: Any) -> BackoffConfig:
     raw = _require_object(value, "failure_backoff")
     initial_seconds = _parse_positive_float(
@@ -551,6 +650,43 @@ def _parse_backoff_config(value: Any) -> BackoffConfig:
         initial_seconds=initial_seconds,
         max_seconds=max_seconds,
         multiplier=multiplier,
+    )
+
+
+def _parse_logging_config(value: Any) -> LoggingConfig:
+    raw = _require_object(value, "logging")
+
+    level = _parse_non_empty_string(
+        raw.get("level", DEFAULT_LOG_LEVEL), "logging.level"
+    ).upper()
+    if level not in VALID_LOG_LEVELS:
+        raise ConfigError(
+            f"logging.level must be one of {', '.join(VALID_LOG_LEVELS)}."
+        )
+
+    file_value = raw.get("file", DEFAULT_LOG_FILE)
+    if file_value is None or file_value == "":
+        log_file: str | None = None
+    else:
+        log_file = _parse_non_empty_string(file_value, "logging.file")
+
+    max_bytes = _parse_positive_int(
+        raw.get("max_bytes", DEFAULT_LOG_MAX_BYTES), "logging.max_bytes"
+    )
+    backup_count = _parse_non_negative_int(
+        raw.get("backup_count", DEFAULT_LOG_BACKUP_COUNT), "logging.backup_count"
+    )
+
+    to_console = raw.get("to_console", DEFAULT_LOG_TO_CONSOLE)
+    if not isinstance(to_console, bool):
+        raise ConfigError("logging.to_console must be a boolean.")
+
+    return LoggingConfig(
+        level=level,
+        file=log_file,
+        max_bytes=max_bytes,
+        backup_count=backup_count,
+        to_console=to_console,
     )
 
 

@@ -17,6 +17,13 @@
       "end": "20:00"
     }
   ],
+  "logging": {
+    "level": "INFO",
+    "file": ".log/cmb_gold_monitor.log",
+    "max_bytes": 5242880,
+    "backup_count": 5,
+    "to_console": true
+  },
   "cmb": {
     "gold_no": "AU9999",
     "url": "https://m.cmbchina.com/api/rate/gold"

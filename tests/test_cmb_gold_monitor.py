@@ -5,6 +5,15 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 
+from analyze_log import (
+    AnalysisError,
+    QuoteRecord,
+    filter_records,
+    parse_log,
+    parse_log_line,
+    parse_time_arg,
+    summarize,
+)
 from cmb_gold_monitor import (
     BackoffConfig,
     ConfigError,
@@ -257,6 +266,86 @@ class FeishuSignTests(unittest.TestCase):
         self.assertEqual(
             generate_feishu_sign("demo", 1599360473),
             "l1N0gAcBjdwBvGm1xMjOF0XSyaLRpR7tuO5dHfhAYc8=",
+        )
+
+
+class LogAnalysisTests(unittest.TestCase):
+    SAMPLE_LOG = (
+        "2026-06-21 13:13:14,078 INFO Quote AU9999 Au99.99 current=936.00 up_down=-3.18 source_time=2026-06-21 13:13\n"
+        "2026-06-21 15:30:11,152 INFO Monitoring disabled by configured time window until 2026-06-21 20:00:00; sleeping 16188s\n"
+        "2026-06-22 01:40:40,153 INFO Quote AU9999 Au99.99 current=0.00 up_down=0.00 source_time=2026-06-21 22:00\n"
+        "2026-06-24 21:21:00,000 INFO Quote AU9999 Au99.99 current=867.00 up_down=-5.00 source_time=2026-06-24 21:21\n"
+        "2026-06-25 10:50:35,000 INFO Quote AUTD Au(T+D) current=900.00 up_down=2.00 source_time=2026-06-25 10:50\n"
+    )
+
+    def _records(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_path = Path(temp_dir) / "log.txt"
+            log_path.write_text(self.SAMPLE_LOG, encoding="utf-8")
+            return parse_log(log_path)
+
+    def test_parse_log_line_extracts_fields(self):
+        record = parse_log_line(
+            "2026-06-21 13:13:14,078 INFO Quote AU9999 Au99.99 current=936.00 up_down=-3.18 source_time=2026-06-21 13:13"
+        )
+        self.assertIsNotNone(record)
+        self.assertEqual(record.gold_no, "AU9999")
+        self.assertEqual(record.variety, "Au99.99")
+        self.assertEqual(record.current_price, Decimal("936.00"))
+        self.assertEqual(record.up_down, Decimal("-3.18"))
+        self.assertEqual(record.timestamp, dt.datetime(2026, 6, 21, 13, 13, 14, 78000))
+
+    def test_parse_log_line_ignores_non_quote_lines(self):
+        self.assertIsNone(parse_log_line("2026-06-21 15:30:11,152 INFO Monitoring disabled ..."))
+        self.assertIsNone(parse_log_line("garbage"))
+
+    def test_parse_log_collects_only_quote_lines(self):
+        records = self._records()
+        self.assertEqual(len(records), 4)
+
+    def test_filter_records_excludes_zero_by_default(self):
+        records = self._records()
+        kept = filter_records(records)
+        self.assertEqual(len(kept), 3)
+        self.assertTrue(all(record.current_price > 0 for record in kept))
+
+    def test_filter_records_can_include_zero(self):
+        records = self._records()
+        self.assertEqual(len(filter_records(records, include_zero=True)), 4)
+
+    def test_filter_records_by_date_and_gold_no(self):
+        records = self._records()
+        kept = filter_records(
+            records,
+            start=dt.datetime(2026, 6, 21),
+            end=dt.datetime(2026, 6, 21, 23, 59, 59),
+            gold_no="au9999",
+        )
+        self.assertEqual([record.current_price for record in kept], [Decimal("936.00")])
+
+    def test_summarize_computes_change_and_extremes(self):
+        records = filter_records(self._records(), gold_no="AU9999")
+        stats = summarize(records)
+        self.assertEqual(stats.count, 2)
+        self.assertEqual(stats.first.current_price, Decimal("936.00"))
+        self.assertEqual(stats.last.current_price, Decimal("867.00"))
+        self.assertEqual(stats.change, Decimal("-69.00"))
+        self.assertEqual(stats.min_record.current_price, Decimal("867.00"))
+        self.assertEqual(stats.max_record.current_price, Decimal("936.00"))
+
+    def test_summarize_rejects_empty(self):
+        with self.assertRaises(AnalysisError):
+            summarize([])
+
+    def test_parse_time_arg_date_only_end_is_end_of_day(self):
+        self.assertEqual(parse_time_arg("2026-06-21", is_end=False), dt.datetime(2026, 6, 21))
+        self.assertEqual(
+            parse_time_arg("2026-06-21", is_end=True),
+            dt.datetime(2026, 6, 21, 23, 59, 59, 999999),
+        )
+        self.assertEqual(
+            parse_time_arg("2026-06-21 13:30", is_end=False),
+            dt.datetime(2026, 6, 21, 13, 30),
         )
 
 

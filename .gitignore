@@ -9,6 +9,7 @@ config.json
 
 # 用户运行时产生的文件
 .log/
+log.txt
 .env/
 .temp_clone/
 .debug/
